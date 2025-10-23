@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Invoice Parser</title>
+
+  <!-- TailwindCSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React + ReactDOM -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+
+  <!-- Babel for JSX support -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <!-- Lucide icons -->
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+
+  <style>
+    body { font-family: system-ui, sans-serif; }
+  </style>
+</head>
+<body class="bg-gradient-to-br from-blue-50 to-indigo-100 min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+    const { Upload, CheckCircle, XCircle, Save, Download, FileText, AlertCircle, Plus, Trash2 } = lucide;
+
+    const InvoiceParser = () => {
+      const [invoices, setInvoices] = useState([]);
+      const [isProcessing, setIsProcessing] = useState(false);
+      const [learnedPatterns, setLearnedPatterns] = useState([]);
+      const [pdfLibLoaded, setPdfLibLoaded] = useState(false);
+      const [loadError, setLoadError] = useState(null);
+      const [debugMode, setDebugMode] = useState(false);
+      const fileInputRef = useRef(null);
+
+      // Load PDF.js
+      useEffect(() => {
+        const loadPdfJs = () => {
+          if (window['pdfjs-dist/build/pdf']) {
+            setPdfLibLoaded(true);
+            return;
+          }
+          const script = document.createElement('script');
+          script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+          script.async = true;
+          script.onload = () => {
+            if (window['pdfjs-dist/build/pdf']) {
+              window['pdfjs-dist/build/pdf'].GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+              setPdfLibLoaded(true);
+            }
+          };
+          script.onerror = () => setLoadError('Failed to load PDF library.');
+          document.head.appendChild(script);
+        };
+        loadPdfJs();
+      }, []);
+
+      // Load learned patterns from localStorage
+      useEffect(() => {
+        const stored = localStorage.getItem('learnedPatterns');
+        if (stored) {
+          try { setLearnedPatterns(JSON.parse(stored)); } 
+          catch (e) { console.error('Error parsing stored patterns:', e); }
+        }
+      }, []);
+
+      const extractTextFromPDF = async (file) => {
+        if (!pdfLibLoaded) throw new Error('PDF library not loaded yet.');
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = async (e) => {
+            try {
+              const typedArray = new Uint8Array(e.target.result);
+              const pdfjsLib = window['pdfjs-dist/build/pdf'];
+              const loadingTask = pdfjsLib.getDocument(typedArray);
+              const pdf = await loadingTask.promise;
+              let fullText = '';
+              for (let i = 1; i <= Math.min(pdf.numPages, 10); i++) {
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
+                fullText += textContent.items.map(i => i.str).join(' ') + '\n';
+              }
+              resolve(fullText);
+            } catch (err) { reject(err); }
+          };
+          reader.onerror = reject;
+          reader.readAsArrayBuffer(file);
+        });
+      };
+
+      const applyLearnedPatterns = (text, fieldName) => {
+        const relevant = learnedPatterns.filter(p => p.field === fieldName);
+        if (!relevant.length) return null;
+        relevant.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+        for (const p of relevant) {
+          if (p.extractedValue && text.includes(p.extractedValue)) return p.extractedValue;
+          if (p.contextBefore && p.contextAfter) {
+            const bi = text.indexOf(p.contextBefore);
+            if (bi !== -1) {
+              const si = bi + p.contextBefore.length;
+              const ai = text.indexOf(p.contextAfter, si);
+              if (ai > si) return text.substring(si, ai).trim();
+            }
+          }
+        }
+        return null;
+      };
+
+      const parseLineItems = (text) => {
+        const items = [];
+        const pat = /(\d{5})\s+(\d+\.?\d*)\s*([A-Z]{2,4})\s+(\d+\.?\d*)\s*([A-Z]{2,4})?\s+(\d+\.\d{2})/g;
+        let m;
+        while ((m = pat.exec(text))) {
+          items.push({
+            id: Date.now() + Math.random(),
+            productCode: m[1], quantity: m[2],
+            unitOfMeasure: m[3], netWeight: m[4] || '', totalPrice: m[6]
+          });
+        }
+        if (!items.length)
+          items.push({ id: Date.now() + Math.random(), productCode:'', quantity:'', unitOfMeasure:'', netWeight:'', totalPrice:'' });
+        return items;
+      };
+
+      const parseInvoiceData = (text, fileName) => {
+        const d = { fileName, invoiceNumber:'', invoiceDate:'', supplierName:'', invoiceTotal:'',
+          rawText:text, validated:false, corrections:[], lineItems:[], appliedPatterns:[] };
+        ['invoiceNumber','invoiceDate','supplierName','invoiceTotal'].forEach(f=>{
+          const v=applyLearnedPatterns(text,f); if(v){d[f]=v; d.appliedPatterns.push(f+' (learned)');}});
+        d.lineItems = parseLineItems(text);
+        return d;
+      };
+
+      const handleFileUpload = async (e) => {
+        const files = Array.from(e.target.files);
+        setIsProcessing(true);
+        for (const f of files) {
+          if (f.type === 'application/pdf') {
+            try {
+              const txt = await extractTextFromPDF(f);
+              const parsed = parseInvoiceData(txt, f.name);
+              setInvoices(p => [...p, { ...parsed, id: Date.now() + Math.random() }]);
+            } catch (err) { alert('Error processing '+f.name+': '+err.message); }
+          }
+        }
+        setIsProcessing(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      };
+
+      const handleHeaderFieldChange = (id, f, v) =>
+        setInvoices(p => p.map(inv => inv.id===id?{...inv,[f]:v}:inv));
+
+      const validateInvoice = (id) => {
+        const inv = invoices.find(i=>i.id===id); if(!inv) return;
+        const newP=[];
+        ['invoiceNumber','invoiceDate','supplierName','invoiceTotal'].forEach(f=>{
+          const val=inv[f]; if(val){const idx=inv.rawText.indexOf(val);
+            newP.push({field:f,extractedValue:val,
+              contextBefore:idx>-1?inv.rawText.substring(Math.max(0,idx-50),idx):'',
+              contextAfter:idx>-1?inv.rawText.substring(idx+val.length,idx+val.length+50):'',
+              timestamp:new Date().toISOString()});
+          }});
+        if(newP.length){
+          setLearnedPatterns(p=>{
+            const up=[...p,...newP]; localStorage.setItem('learnedPatterns',JSON.stringify(up)); return up;
+          });
+        }
+        setInvoices(p=>p.map(i=>i.id===id?{...i,validated:true}:i));
+      };
+
+      const exportData = () => {
+        const val=invoices.filter(i=>i.validated);
+        const rows=[['Invoice Number','Invoice Date','Supplier','Total','Product','Qty','Unit','Weight','UnitPrice','TotalPrice','File']];
+        val.forEach(inv=>inv.lineItems.forEach(it=>{
+          const u=it.quantity&&it.totalPrice?(parseFloat(it.totalPrice)/parseFloat(it.quantity)).toFixed(5):'';
+          rows.push([inv.invoiceNumber,inv.invoiceDate,inv.supplierName,inv.invoiceTotal,it.productCode,it.quantity,it.unitOfMeasure,it.netWeight,u,it.totalPrice,inv.fileName]);
+        }));
+        const csv=rows.map(r=>r.join(',')).join('\n');
+        const blob=new Blob([csv],{type:'text/csv'}); const url=URL.createObjectURL(blob);
+        const a=document.createElement('a'); a.href=url; a.download='invoices_'+new Date().toISOString().split('T')[0]+'.csv';
+        a.click(); URL.revokeObjectURL(url);
+      };
+
+      const deleteInvoice=id=>setInvoices(p=>p.filter(i=>i.id!==id));
+
+      return (
+        <div className="max-w-6xl mx-auto p-6">
+          <div className="bg-white rounded-lg shadow p-6 mb-6">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <FileText className="w-6 h-6 text-indigo-600"/>
+                <h1 className="text-2xl font-bold text-gray-800">Smart Invoice Parser</h1>
+              </div>
+              {invoices.some(i=>i.validated)&&(
+                <button onClick={exportData} className="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 flex items-center gap-2">
+                  <Download className="w-4 h-4"/> Export CSV
+                </button>
+              )}
+            </div>
+
+            <div className="border-2 border-dashed rounded-lg p-6 text-center bg-indigo-50">
+              <input ref={fileInputRef} type="file" accept="application/pdf" multiple onChange={handleFileUpload} className="hidden" id="upload"/>
+              <label htmlFor="upload" className="cursor-pointer block">
+                <Upload className="w-10 h-10 mx-auto text-indigo-600 mb-2"/>
+                <p className="text-gray-700 font-medium">Upload PDF Invoices</p>
+                <p className="text-sm text-gray-500">Click to browse or drag & drop</p>
+              </label>
+            </div>
+
+            {isProcessing && <p className="mt-3 text-blue-700">Processing PDFs...</p>}
+
+            {learnedPatterns.length>0 && (
+              <div className="mt-4 p-3 bg-green-50 border border-green-200 rounded">
+                <div className="flex justify-between items-center">
+                  <span className="text-green-700 font-medium">Learning DB: {learnedPatterns.length} patterns learned</span>
+                  <div className="flex gap-2">
+                    <button onClick={()=>setDebugMode(!debugMode)} className="px-3 py-1 text-sm bg-green-600 text-white rounded">{debugMode?'Hide':'Show'} Patterns</button>
+                    <button onClick={()=>{localStorage.removeItem('learnedPatterns');setLearnedPatterns([]);}} className="px-3 py-1 text-sm bg-red-600 text-white rounded">Clear</button>
+                  </div>
+                </div>
+                {debugMode && (
+                  <div className="mt-2 bg-white border rounded p-2 max-h-40 overflow-y-auto text-xs">
+                    {learnedPatterns.slice(-15).reverse().map((p,i)=>(
+                      <div key={i}><b>{p.field}</b>: {p.extractedValue}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {invoices.map(inv=>(
+            <div key={inv.id} className="bg-white rounded shadow p-4 mb-4">
+              <div className="flex justify-between items-center mb-2">
+                <h3 className="font-semibold text-gray-800">{inv.fileName}</h3>
+                <div className="flex gap-2">
+                  {!inv.validated && <button onClick={()=>validateInvoice(inv.id)} className="px-3 py-1 bg-indigo-600 text-white rounded flex items-center gap-1"><Save className="w-4 h-4"/> Validate</button>}
+                  <button onClick={()=>deleteInvoice(inv.id)} className="px-3 py-1 bg-red-600 text-white rounded flex items-center gap-1"><XCircle className="w-4 h-4"/> Delete</button>
+                </div>
+              </div>
+              <div className="grid md:grid-cols-2 gap-3">
+                {['invoiceNumber','invoiceDate','supplierName','invoiceTotal'].map(f=>(
+                  <input key={f} type="text" placeholder={f.replace(/([A-Z])/g,' $1')} value={inv[f]} disabled={inv.validated}
+                    onChange={e=>handleHeaderFieldChange(inv.id,f,e.target.value)}
+                    className={`border p-2 rounded ${inv.validated?'bg-gray-100':''}`}/>
+                ))}
+              </div>
+              {inv.appliedPatterns?.length>0&&<p className="mt-2 text-sm text-blue-700">Auto-filled: {inv.appliedPatterns.join(', ')}</p>}
+            </div>
+          ))}
+        </div>
+      );
+    };
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<InvoiceParser />);
+  </script>
+</body>
+</html>
